@@ -5,7 +5,7 @@ import pandas as pd
 import numpy as np
 from sklearn.model_selection import train_test_split
 from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import OneHotEncoder, StandardScaler, MinMaxScaler, RobustScaler, LabelEncoder
+from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler, MinMaxScaler, RobustScaler, LabelEncoder
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 
@@ -52,14 +52,14 @@ REGRESSION_MODELS = {
 }
 
 def get_model_instance(problem_type: str, model_name: str, hyperparameters: dict = None):
-    """Instantiates the model and dynamically injects user hyperparameters."""
+    # Dynamically use hyperparameter.
     if hyperparameters is None:
         hyperparameters = {}
 
     normalized_name = str(model_name).lower().replace("_", " ").replace("-", " ").strip()
     is_classification = str(problem_type).lower() == "classification"
     
-    # Force a random state for reproducible results
+    # Using random state for selected models
     if normalized_name not in ["linear regression", "logistic regression", "knn", "svm", "svm classifier", "svr", "svr regressor"]:
          hyperparameters["random_state"] = 42
 
@@ -79,9 +79,9 @@ def get_model_instance(problem_type: str, model_name: str, hyperparameters: dict
 
 def run_automl_training(file_path: str, target_column: str, problem_type: str, 
                         selected_model_name: str, scaling_type: str, imputation_type: str, 
-                        hyperparameters: dict, output_dir: str):
+                        encoding_type: str, hyperparameters: dict, output_dir: str):
     
-    # This ensure the output directory exists before we try to save anything
+    # Ensure the output directory exists before we try to save anything
     os.makedirs(output_dir, exist_ok=True)
     
     df = pd.read_csv(file_path)
@@ -89,8 +89,7 @@ def run_automl_training(file_path: str, target_column: str, problem_type: str,
     if target_column not in df.columns:
         raise ValueError(f"Target column '{target_column}' not found in dataset.")
         
-    # Always drop rows where the target variable is missing. 
-    # You cannot train a model on a row if you don't know the answer.
+    # Always drop rows where the target variable is missing
     df = df.dropna(subset=[target_column])
         
     # Drop columns that are 100% empty (NaN)
@@ -104,35 +103,42 @@ def run_automl_training(file_path: str, target_column: str, problem_type: str,
     is_classification = str(problem_type).lower() == "classification"
     
     if is_classification:
-        # [UPDATE] Simplified check and converted to string to avoid mixed-type errors
         le = LabelEncoder()
         y = le.fit_transform(y.astype(str))
         joblib.dump(le, os.path.join(output_dir, "label_encoder.pkl"))
     else:
-        # For regression, ensure numeric. (NaNs were already dropped above)
         y = pd.to_numeric(y, errors='coerce')
         
-    # GUARDRAIL: Identify raw categorical columns and filter out high cardinality 
-    # [UPDATE] Explicitly cast boolean columns to strings so the imputer/encoder handles them gracefully
+    # Categorical Column Processing
     bool_cols = X.select_dtypes(include=['bool']).columns
     X[bool_cols] = X[bool_cols].astype(str)
     
     raw_cat_cols = X.select_dtypes(include=['object', 'category']).columns.tolist()
     
-    # Only keep categorical columns with less than 15 unique values
-    cat_cols = [col for col in raw_cat_cols if X[col].nunique() < 15]
+    selected_encoding = str(encoding_type).lower().strip()
     
-    # Drop the high-cardinality columns
-    dropped_cats = set(raw_cat_cols) - set(cat_cols)
-    X = X.drop(columns=dropped_cats)
-    
+    if selected_encoding == "ordinal":
+        # Ordinal encoding handles high cardinality well, so we keep all categorical columns
+        cat_cols = raw_cat_cols
+        dropped_cats = []
+        encoder_step = ("encoder", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1))
+    else:
+        # Default to One-Hot Encoding: Filter out high cardinality to prevent memory explosion
+        cat_cols = [col for col in raw_cat_cols if X[col].nunique() < 15]
+        dropped_cats = set(raw_cat_cols) - set(cat_cols)
+        X = X.drop(columns=dropped_cats)
+        encoder_step = ("encoder", OneHotEncoder(handle_unknown="ignore", sparse_output=False))
+        
     num_cols = X.select_dtypes(include=['number']).columns.tolist()
     
     # Dynamic Missing Value Imputation Selection
     valid_imputers = ["mean", "median", "most_frequent"]
-    selected_imputer = str(imputation_type).lower().replace(" ", "_")
-    if selected_imputer not in valid_imputers:
-        selected_imputer = "median"
+    if imputation_type:
+        selected_imputer = str(imputation_type).lower().replace(" ", "_")
+        if selected_imputer not in valid_imputers:
+            selected_imputer = "median"
+    else:
+        selected_imputer = "median" # Fallback
 
     # Preprocessing pipelines
     scaler_step = None
@@ -151,8 +157,7 @@ def run_automl_training(file_path: str, target_column: str, problem_type: str,
     
     cat_pipeline = Pipeline([
         ("imputer", SimpleImputer(strategy="most_frequent")),
-        # handle_unknown="ignore" handles unseen categories in future predictions
-        ("encoder", OneHotEncoder(handle_unknown="ignore", sparse_output=False))
+        encoder_step
     ])
     
     preprocessor = ColumnTransformer([
@@ -160,7 +165,7 @@ def run_automl_training(file_path: str, target_column: str, problem_type: str,
         ("cat", cat_pipeline, cat_cols)
     ])
     
-    # Added stratify=y for classification tasks to maintain class balance in splits
+    # Stratify y for classification to maintain class distribution
     if is_classification:
         X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42, stratify=y)
     else:
@@ -190,9 +195,12 @@ def run_automl_training(file_path: str, target_column: str, problem_type: str,
         metrics_results["mean_squared_error"] = float(mean_squared_error(y_test, predictions))
         metrics_results["mean_absolute_error"] = float(mean_absolute_error(y_test, predictions))
         
-    encoded_names = full_pipeline.named_steps["preprocessing"].get_feature_names_out()
+    try:
+        encoded_names = full_pipeline.named_steps["preprocessing"].get_feature_names_out().tolist()
+    except Exception:
+        encoded_names = ["Feature names could not be extracted"]
 
-    # Save
+    # Save the model
     clean_model_name = str(selected_model_name).lower().replace(' ', '_').replace('-', '_')
     model_filename = f"{clean_model_name}_model.pkl"
     model_save_path = os.path.join(output_dir, model_filename)
@@ -204,7 +212,7 @@ def run_automl_training(file_path: str, target_column: str, problem_type: str,
         json.dump({
             "original_features": raw_feature_list, 
             "dropped_high_cardinality_features": list(dropped_cats),
-            "encoded_features": encoded_names.tolist()
+            "encoded_features": encoded_names
         }, f)
         
     return {
